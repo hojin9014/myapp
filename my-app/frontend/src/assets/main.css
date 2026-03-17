@@ -2,7 +2,7 @@
 
 #app {
   /* 앱 전체 최대 너비와 좌우 여백을 여기서 관리한다. */
-  width: min(1240px, calc(100% - 2rem));
+  width: min(1720px, calc(100% - 2rem));
   margin: 0 auto;
   padding: 2rem 0 3rem;
 }

@@ -21,6 +21,8 @@ import java.util.List;
 @Transactional(readOnly = true)
 public class PostService {
 
+    private static final int MAX_TITLE_LENGTH = 255;
+
     /**
      * Spring Data JPA가 제공하는 기본 CRUD 기능을 이용해 게시글을 저장/조회한다.
      */
@@ -45,10 +47,10 @@ public class PostService {
 
     /**
      * 게시글 목록을 조회한다.
-     * 현재 구현은 id 내림차순으로 정렬해서 최신에 생성된 글이 먼저 보이도록 한다.
+     * 최근 수정된 글이 먼저 보이도록 updatedAt 내림차순으로 정렬한다.
      */
     public List<PostResponse> findAll() {
-        return postRepository.findAll(Sort.by(Sort.Direction.DESC, "id")).stream()
+        return postRepository.findAll(Sort.by(Sort.Direction.DESC, "updatedAt", "id")).stream()
                 .map(PostResponse::from)
                 .toList();
     }
@@ -102,6 +104,10 @@ public class PostService {
     private void validateRequest(String title, String content) {
         if (!StringUtils.hasText(title)) {
             throw new IllegalArgumentException("제목은 비어 있을 수 없습니다.");
+        }
+
+        if (title.trim().length() > MAX_TITLE_LENGTH) {
+            throw new IllegalArgumentException("제목은 255자를 초과할 수 없습니다.");
         }
 
         if (!StringUtils.hasText(content)) {

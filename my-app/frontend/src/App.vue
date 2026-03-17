@@ -1,243 +1,684 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
 
-import { createPost, deletePost, fetchPost, fetchPosts, updatePost } from './api/posts'
+import {
+  addTeamMember,
+  createTeam,
+  createTeamSchedule,
+  createUser,
+  deleteTeamSchedule,
+  fetchUsers,
+  fetchTeamMembers,
+  fetchTeamSchedules,
+  fetchTeams,
+  updateTeamSchedule,
+} from './api/collaboration'
 
-// 게시글 목록과 현재 선택된 게시글을 따로 관리해 목록/상세 영역을 독립적으로 갱신한다.
-const posts = ref([])
-const activePostId = ref(null)
-const activePost = ref(null)
+const SCHEDULE_STATUSES = [
+  { value: 'ALL', label: '전체' },
+  { value: 'PLANNED', label: '예정' },
+  { value: 'IN_PROGRESS', label: '진행 중' },
+  { value: 'DONE', label: '완료' },
+  { value: 'CANCELED', label: '취소' },
+]
 
-// 작성 모드(create)와 수정 모드(edit)를 분리해 버튼/제출 동작을 명확하게 제어한다.
-const editorMode = ref('create')
+const TEAM_ROLES = [
+  { value: 'OWNER', label: '소유자' },
+  { value: 'ADMIN', label: '관리자' },
+  { value: 'MEMBER', label: '멤버' },
+]
 
-// 목록 조회, 상세 조회, 저장 요청은 서로 다른 로딩 상태를 갖도록 분리했다.
-const isListLoading = ref(true)
-const isDetailLoading = ref(false)
-const isSubmitting = ref(false)
+const users = ref([])
+const teams = ref([])
+const members = ref([])
+const schedules = ref([])
+const activeTeamId = ref(null)
+const activeScheduleId = ref(null)
+const activeSchedule = ref(null)
 
-// 성공/실패 메시지는 상단 배너로 보여 주기 위해 별도 상태로 관리한다.
+const scheduleMode = ref('create')
+const rangePreset = ref('week')
+const statusFilter = ref('ALL')
+const fromDate = ref('')
+const toDate = ref('')
+
+const isTeamsLoading = ref(true)
+const isUsersLoading = ref(true)
+const isMembersLoading = ref(false)
+const isSchedulesLoading = ref(false)
+const isSubmittingUser = ref(false)
+const isSubmittingTeam = ref(false)
+const isSubmittingMember = ref(false)
+const isSubmittingSchedule = ref(false)
+
 const noticeMessage = ref('')
 const errorMessage = ref('')
 
-// 폼 입력 상태는 reactive 객체 하나로 묶어 양방향 바인딩을 단순화했다.
-const form = reactive({
-  title: '',
-  content: '',
+const userForm = reactive({
+  name: '',
+  email: '',
 })
 
-// 서버에서 받은 날짜 문자열을 한국어 로케일 형식으로 통일해서 보여 준다.
-const dateFormatter = new Intl.DateTimeFormat('ko-KR', {
+const teamForm = reactive({
+  name: '',
+  description: '',
+})
+
+const memberForm = reactive({
+  userId: '',
+  role: 'MEMBER',
+})
+
+const scheduleForm = reactive(buildScheduleForm())
+
+const dateFormatter = new Intl.DateTimeFormat('ko-KR', { dateStyle: 'medium' })
+const dateTimeFormatter = new Intl.DateTimeFormat('ko-KR', {
   dateStyle: 'medium',
   timeStyle: 'short',
 })
+const weekdayFormatter = new Intl.DateTimeFormat('ko-KR', {
+  month: 'long',
+  day: 'numeric',
+  weekday: 'short',
+})
+const timeFormatter = new Intl.DateTimeFormat('ko-KR', {
+  hour: 'numeric',
+  minute: '2-digit',
+})
 
-// 화면 상단 통계 카드에서 사용하는 파생 상태들이다.
-const totalPosts = computed(() => posts.value.length)
+const activeTeam = computed(() => teams.value.find((team) => team.id === activeTeamId.value) ?? null)
+const memberUserIds = computed(() => new Set(members.value.map((member) => member.userId)))
 
-const latestUpdatedAt = computed(() => {
-  if (posts.value.length === 0) {
-    return '아직 게시글이 없습니다'
+const visibleMembersCount = computed(() => {
+  if (members.value.length > 0) {
+    return members.value.length
   }
 
-  return formatDate(posts.value[0].updatedAt)
+  return activeTeam.value?.memberCount ?? 0
 })
 
-const editorHeading = computed(() =>
-  editorMode.value === 'create' ? '새 글 작성' : '선택한 글 수정',
+const totalTeams = computed(() => teams.value.length)
+const availableUsers = computed(() => users.value.filter((user) => !memberUserIds.value.has(user.id)))
+
+const schedulesByStatus = computed(() =>
+  schedules.value.reduce(
+    (accumulator, schedule) => {
+      accumulator.ALL += 1
+      accumulator[schedule.status] = (accumulator[schedule.status] ?? 0) + 1
+      return accumulator
+    },
+    {
+      ALL: 0,
+      PLANNED: 0,
+      IN_PROGRESS: 0,
+      DONE: 0,
+      CANCELED: 0,
+    },
+  ),
 )
 
-const editorDescription = computed(() =>
-  editorMode.value === 'create'
-    ? '간단히 입력하고 바로 저장해 보세요.'
-    : '현재 선택한 게시글 내용을 편집 중입니다.',
+const filteredSchedules = computed(() => {
+  if (statusFilter.value === 'ALL') {
+    return schedules.value
+  }
+
+  return schedules.value.filter((schedule) => schedule.status === statusFilter.value)
+})
+
+const groupedSchedules = computed(() => {
+  const groups = new Map()
+
+  for (const schedule of filteredSchedules.value) {
+    const key = schedule.startAt.slice(0, 10)
+
+    if (!groups.has(key)) {
+      groups.set(key, [])
+    }
+
+    groups.get(key).push(schedule)
+  }
+
+  return [...groups.entries()].map(([dateKey, items]) => ({
+    dateKey,
+    label: formatDateHeading(dateKey),
+    count: items.length,
+    items,
+  }))
+})
+
+const scheduleEditorHeading = computed(() =>
+  scheduleMode.value === 'create' ? '새 일정 만들기' : '선택 일정 수정',
 )
 
-const titleLength = computed(() => form.title.trim().length)
-const contentLength = computed(() => form.content.trim().length)
+const scheduleEditorDescription = computed(() =>
+  scheduleMode.value === 'create'
+    ? '팀이 함께 볼 일정 카드를 등록합니다.'
+    : '현재 선택된 일정 내용을 팀 보드에 맞게 갱신합니다.',
+)
+
+const titleLength = computed(() => scheduleForm.title.trim().length)
+
+const completionRate = computed(() => {
+  if (schedules.value.length === 0) {
+    return '0%'
+  }
+
+  const doneCount = schedulesByStatus.value.DONE ?? 0
+  return `${Math.round((doneCount / schedules.value.length) * 100)}%`
+})
+
+const rangeLabel = computed(() => {
+  if (!fromDate.value || !toDate.value) {
+    return '기간을 선택해 주세요'
+  }
+
+  return `${formatDateOnly(fromDate.value)} - ${formatDateOnly(toDate.value)}`
+})
 
 onMounted(async () => {
-  // 첫 렌더링 직후 목록을 불러와 화면의 기본 상태를 잡는다.
-  await loadPosts()
+  applyRangePreset('week', false)
+  await Promise.all([loadUsers(), loadTeams()])
 })
 
-// 게시글 목록을 다시 불러오고, 가능하면 기존에 보던 글을 계속 선택 상태로 유지한다.
-async function loadPosts(preferredId = activePostId.value) {
-  isListLoading.value = true
+async function loadUsers(preferredUserId = memberForm.userId) {
+  isUsersLoading.value = true
+
+  try {
+    const data = await fetchUsers()
+    users.value = data
+    alignMemberSelection(preferredUserId)
+  } catch (error) {
+    errorMessage.value = error.message
+    users.value = []
+    memberForm.userId = ''
+  } finally {
+    isUsersLoading.value = false
+  }
+}
+
+async function loadTeams(preferredTeamId = activeTeamId.value, preferredScheduleId = activeScheduleId.value) {
+  isTeamsLoading.value = true
   clearError()
 
   try {
-    const data = await fetchPosts()
-    posts.value = data
+    const data = await fetchTeams()
+    teams.value = data
 
     if (data.length === 0) {
-      // 게시글이 하나도 없으면 상세 패널도 함께 비운다.
-      activePostId.value = null
-      activePost.value = null
+      activeTeamId.value = null
+      members.value = []
+      schedules.value = []
+      activeScheduleId.value = null
+      activeSchedule.value = null
+      resetScheduleForm(false)
       return
     }
 
-    // 이전에 선택했던 글이 아직 존재하면 그대로 유지하고,
-    // 없으면 가장 먼저 보이는 글을 기본 선택값으로 삼는다.
-    const nextId =
-      preferredId && data.some((post) => post.id === preferredId) ? preferredId : data[0].id
+    const nextTeamId =
+      preferredTeamId && data.some((team) => team.id === preferredTeamId) ? preferredTeamId : data[0].id
 
-    await selectPost(nextId, false)
+    await loadTeamWorkspace(nextTeamId, preferredScheduleId)
   } catch (error) {
     errorMessage.value = error.message
   } finally {
-    isListLoading.value = false
+    isTeamsLoading.value = false
   }
 }
 
-// 목록에서 선택한 게시글 상세를 가져온다.
-// clearStatus 옵션은 성공 메시지를 유지할지 여부를 제어하기 위해 둔 값이다.
-async function selectPost(id, clearStatus = true) {
-  if (!id) {
-    activePostId.value = null
-    activePost.value = null
+async function loadTeamWorkspace(teamId, preferredScheduleId = activeScheduleId.value) {
+  if (!teamId) {
     return
   }
 
-  if (clearStatus) {
-    clearError()
-  }
-
-  isDetailLoading.value = true
+  activeTeamId.value = teamId
+  isMembersLoading.value = true
+  isSchedulesLoading.value = true
+  clearError()
 
   try {
-    activePost.value = await fetchPost(id)
-    activePostId.value = id
+    const [memberData, scheduleData] = await Promise.all([
+      fetchTeamMembers(teamId),
+      fetchTeamSchedules(teamId, {
+        from: fromDate.value,
+        to: toDate.value,
+      }),
+    ])
+
+    members.value = memberData
+    schedules.value = scheduleData
+    syncActiveSchedule(preferredScheduleId)
+    alignMemberSelection()
+  } catch (error) {
+    errorMessage.value = error.message
+    members.value = []
+    schedules.value = []
+    activeScheduleId.value = null
+    activeSchedule.value = null
+    alignMemberSelection()
+  } finally {
+    isMembersLoading.value = false
+    isSchedulesLoading.value = false
+  }
+}
+
+function syncActiveSchedule(preferredScheduleId = activeScheduleId.value) {
+  if (schedules.value.length === 0) {
+    activeScheduleId.value = null
+    activeSchedule.value = null
+
+    if (scheduleMode.value === 'edit') {
+      resetScheduleForm(false)
+    }
+    return
+  }
+
+  const nextSchedule =
+    schedules.value.find((schedule) => schedule.id === preferredScheduleId) ?? schedules.value[0]
+
+  activeScheduleId.value = nextSchedule.id
+  activeSchedule.value = nextSchedule
+
+  if (scheduleMode.value === 'edit') {
+    fillScheduleForm(nextSchedule)
+  }
+}
+
+async function selectTeam(teamId) {
+  if (teamId === activeTeamId.value) {
+    return
+  }
+
+  clearStatus()
+  resetScheduleForm(false)
+  await loadTeamWorkspace(teamId, null)
+}
+
+function selectSchedule(scheduleId) {
+  const selected = schedules.value.find((schedule) => schedule.id === scheduleId)
+  if (!selected) {
+    return
+  }
+
+  activeScheduleId.value = selected.id
+  activeSchedule.value = selected
+  clearError()
+
+  if (scheduleMode.value === 'edit') {
+    fillScheduleForm(selected)
+  }
+}
+
+function prepareScheduleCreateMode(clearState = true) {
+  resetScheduleForm(clearState)
+}
+
+function prepareScheduleEditMode() {
+  if (!activeSchedule.value) {
+    return
+  }
+
+  scheduleMode.value = 'edit'
+  fillScheduleForm(activeSchedule.value)
+  clearStatus()
+}
+
+function alignMemberSelection(preferredUserId = memberForm.userId) {
+  if (availableUsers.value.length === 0) {
+    memberForm.userId = ''
+    return
+  }
+
+  const parsedPreferredUserId = preferredUserId ? Number(preferredUserId) : null
+  const nextUser =
+    availableUsers.value.find((user) => user.id === parsedPreferredUserId) ?? availableUsers.value[0]
+
+  memberForm.userId = String(nextUser.id)
+}
+
+async function submitUser() {
+  if (isSubmittingUser.value) {
+    return
+  }
+
+  isSubmittingUser.value = true
+  clearStatus()
+
+  try {
+    const createdUser = await createUser({
+      name: userForm.name,
+      email: userForm.email,
+    })
+
+    userForm.name = ''
+    userForm.email = ''
+    noticeMessage.value = '새 협업 사용자를 등록했습니다.'
+    await loadUsers(createdUser.id)
   } catch (error) {
     errorMessage.value = error.message
   } finally {
-    isDetailLoading.value = false
+    isSubmittingUser.value = false
   }
 }
 
-// 작성 모드로 전환하면서 입력 폼을 비운다.
-function prepareCreateMode() {
-  resetEditorForm()
-  clearStatus()
-}
-
-// 현재 선택된 게시글 내용을 수정 폼에 채워 넣는다.
-function prepareEditMode() {
-  if (!activePost.value) {
+async function submitTeam() {
+  if (isSubmittingTeam.value) {
     return
   }
 
-  editorMode.value = 'edit'
-  form.title = activePost.value.title
-  form.content = activePost.value.content
+  isSubmittingTeam.value = true
   clearStatus()
+
+  try {
+    const createdTeam = await createTeam({
+      name: teamForm.name,
+      description: teamForm.description,
+    })
+
+    teamForm.name = ''
+    teamForm.description = ''
+    noticeMessage.value = '새 팀 공간을 만들었습니다.'
+    await loadTeams(createdTeam.id, null)
+  } catch (error) {
+    errorMessage.value = error.message
+  } finally {
+    isSubmittingTeam.value = false
+  }
 }
 
-// 작성/수정 공용 제출 함수다.
-// 현재 모드에 따라 create API 또는 update API를 호출한다.
-async function submitPost() {
-  if (isSubmitting.value) {
+async function submitMember() {
+  if (!activeTeamId.value || !memberForm.userId || isSubmittingMember.value) {
     return
   }
 
-  isSubmitting.value = true
+  isSubmittingMember.value = true
   clearStatus()
+
+  try {
+    await addTeamMember(activeTeamId.value, {
+      userId: Number(memberForm.userId),
+      role: memberForm.role,
+    })
+
+    noticeMessage.value = '선택한 사용자를 팀 멤버로 추가했습니다.'
+    memberForm.role = 'MEMBER'
+    await loadTeams(activeTeamId.value, activeScheduleId.value)
+  } catch (error) {
+    errorMessage.value = error.message
+  } finally {
+    isSubmittingMember.value = false
+  }
+}
+
+async function submitSchedule() {
+  if (!activeTeamId.value || isSubmittingSchedule.value) {
+    return
+  }
+
+  isSubmittingSchedule.value = true
+  clearStatus()
+
+  const wasEditMode = scheduleMode.value === 'edit'
 
   try {
     const payload = {
-      title: form.title,
-      content: form.content,
+      title: scheduleForm.title,
+      description: scheduleForm.description,
+      startAt: ensureDateTimeWithSeconds(scheduleForm.startAt),
+      endAt: ensureDateTimeWithSeconds(scheduleForm.endAt),
+      allDay: scheduleForm.allDay,
+      status: scheduleForm.status,
     }
 
-    // 모드에 맞는 API를 선택해 호출한다.
-    const savedPost =
-      editorMode.value === 'create'
-        ? await createPost(payload)
-        : await updatePost(activePostId.value, payload)
+    const savedSchedule = wasEditMode
+      ? await updateTeamSchedule(activeTeamId.value, activeScheduleId.value, payload)
+      : await createTeamSchedule(activeTeamId.value, payload)
 
-    noticeMessage.value =
-      editorMode.value === 'create'
-        ? '게시글을 등록했습니다.'
-        : '게시글을 수정했습니다.'
+    await loadTeamWorkspace(activeTeamId.value, savedSchedule.id)
 
-    resetEditorForm()
-    await loadPosts(savedPost.id)
+    noticeMessage.value = wasEditMode
+      ? '선택한 일정을 수정했습니다.'
+      : '새 팀 일정을 등록했습니다.'
+
+    if (wasEditMode) {
+      scheduleMode.value = 'edit'
+      if (activeSchedule.value) {
+        fillScheduleForm(activeSchedule.value)
+      }
+    } else {
+      resetScheduleForm(false)
+    }
   } catch (error) {
     errorMessage.value = error.message
   } finally {
-    isSubmitting.value = false
+    isSubmittingSchedule.value = false
   }
 }
 
-// 현재 선택된 글을 삭제한다.
-// 사용자의 실수 방지를 위해 브라우저 기본 confirm으로 한 번 더 확인한다.
-async function removeSelectedPost() {
-  if (!activePost.value || isSubmitting.value) {
+async function removeSelectedSchedule() {
+  if (!activeTeamId.value || !activeSchedule.value || isSubmittingSchedule.value) {
     return
   }
 
-  const shouldDelete = window.confirm(`"${activePost.value.title}" 게시글을 삭제할까요?`)
-
+  const shouldDelete = window.confirm(`"${activeSchedule.value.title}" 일정을 삭제할까요?`)
   if (!shouldDelete) {
     return
   }
 
-  const deletedId = activePost.value.id
+  const deletedId = activeSchedule.value.id
 
-  isSubmitting.value = true
+  isSubmittingSchedule.value = true
   clearStatus()
 
   try {
-    await deletePost(deletedId)
-
-    noticeMessage.value = '게시글을 삭제했습니다.'
-    resetEditorForm()
-    await loadPosts(getFallbackPostId(deletedId))
+    await deleteTeamSchedule(activeTeamId.value, deletedId)
+    resetScheduleForm(false)
+    noticeMessage.value = '일정을 삭제했습니다.'
+    await loadTeamWorkspace(activeTeamId.value, getFallbackScheduleId(deletedId))
   } catch (error) {
     errorMessage.value = error.message
   } finally {
-    isSubmitting.value = false
+    isSubmittingSchedule.value = false
   }
 }
 
-// 삭제 후에는 방금 지운 글을 제외한 다른 글을 자동 선택하도록 후보 id를 만든다.
-function getFallbackPostId(deletedId) {
-  const nextPost = posts.value.find((post) => post.id !== deletedId)
-  return nextPost?.id ?? null
+function getFallbackScheduleId(deletedId) {
+  const nextSchedule = schedules.value.find((schedule) => schedule.id !== deletedId)
+  return nextSchedule?.id ?? null
 }
 
-// 작성 모드 초기 상태로 폼을 되돌린다.
-function resetEditorForm() {
-  editorMode.value = 'create'
-  form.title = ''
-  form.content = ''
+async function refreshWorkspace() {
+  if (!activeTeamId.value) {
+    await loadTeams()
+    return
+  }
+
+  await loadTeamWorkspace(activeTeamId.value, activeScheduleId.value)
 }
 
-// 성공 메시지는 유지하고 에러 메시지만 지우고 싶을 때 사용한다.
+async function applyRangePreset(preset, shouldReload = true) {
+  rangePreset.value = preset
+
+  const today = new Date()
+  let start
+  let end
+
+  if (preset === 'month') {
+    start = new Date(today.getFullYear(), today.getMonth(), 1)
+    end = new Date(today.getFullYear(), today.getMonth() + 1, 0)
+  } else {
+    start = getStartOfWeek(today)
+    end = addDays(start, 6)
+  }
+
+  fromDate.value = formatDateInput(start)
+  toDate.value = formatDateInput(end)
+
+  if (scheduleMode.value === 'create') {
+    resetScheduleForm(false)
+  }
+
+  if (shouldReload && activeTeamId.value) {
+    await loadTeamWorkspace(activeTeamId.value, activeScheduleId.value)
+  }
+}
+
+async function applyCustomRange() {
+  rangePreset.value = 'custom'
+
+  if (scheduleMode.value === 'create') {
+    resetScheduleForm(false)
+  }
+
+  if (activeTeamId.value) {
+    await loadTeamWorkspace(activeTeamId.value, activeScheduleId.value)
+  }
+}
+
+function resetScheduleForm(clearState = true) {
+  scheduleMode.value = 'create'
+
+  const defaults = buildScheduleForm(fromDate.value)
+  scheduleForm.title = defaults.title
+  scheduleForm.description = defaults.description
+  scheduleForm.startAt = defaults.startAt
+  scheduleForm.endAt = defaults.endAt
+  scheduleForm.allDay = defaults.allDay
+  scheduleForm.status = defaults.status
+
+  if (clearState) {
+    clearStatus()
+  }
+}
+
+function fillScheduleForm(schedule) {
+  scheduleForm.title = schedule.title
+  scheduleForm.description = schedule.description ?? ''
+  scheduleForm.startAt = normalizeDateTimeInput(schedule.startAt)
+  scheduleForm.endAt = normalizeDateTimeInput(schedule.endAt)
+  scheduleForm.allDay = schedule.allDay
+  scheduleForm.status = schedule.status
+}
+
 function clearError() {
   errorMessage.value = ''
 }
 
-// 저장/수정/삭제 전에 이전 상태 메시지를 모두 비운다.
 function clearStatus() {
   noticeMessage.value = ''
   errorMessage.value = ''
 }
 
-// 날짜 출력 형식을 화면 전체에서 일관되게 유지한다.
-function formatDate(value) {
-  return dateFormatter.format(new Date(value))
+function formatDateOnly(dateLike) {
+  return dateFormatter.format(createLocalDate(dateLike))
 }
 
-// 목록 카드에서는 너무 긴 본문이 레이아웃을 깨지 않도록 짧게 축약해서 보여 준다.
-function summarizeContent(content) {
-  const normalized = content.replace(/\s+/g, ' ').trim()
+function formatDateHeading(dateLike) {
+  return weekdayFormatter.format(createLocalDate(dateLike))
+}
 
-  if (normalized.length <= 92) {
+function formatDateTime(dateLike) {
+  return dateTimeFormatter.format(new Date(dateLike))
+}
+
+function formatTimeRange(schedule) {
+  if (schedule.allDay) {
+    return '하루 종일'
+  }
+
+  return `${timeFormatter.format(new Date(schedule.startAt))} - ${timeFormatter.format(new Date(schedule.endAt))}`
+}
+
+function formatStatus(status) {
+  return SCHEDULE_STATUSES.find((item) => item.value === status)?.label ?? status
+}
+
+function formatRole(role) {
+  return TEAM_ROLES.find((item) => item.value === role)?.label ?? role
+}
+
+function summarizeText(text, maxLength = 110) {
+  const normalized = (text ?? '').replace(/\s+/g, ' ').trim()
+
+  if (!normalized) {
+    return '설명이 아직 등록되지 않았습니다.'
+  }
+
+  if (normalized.length <= maxLength) {
     return normalized
   }
 
-  return `${normalized.slice(0, 92)}...`
+  return `${normalized.slice(0, maxLength)}...`
+}
+
+function statusClassName(status) {
+  return `status-badge--${status.toLowerCase().replace('_', '-')}`
+}
+
+function buildScheduleForm(baseDate = null) {
+  const anchor = baseDate ? createLocalDate(baseDate) : new Date()
+  const start = new Date(anchor)
+  start.setHours(9, 0, 0, 0)
+
+  const end = new Date(start)
+  end.setHours(10, 0, 0, 0)
+
+  return {
+    title: '',
+    description: '',
+    startAt: formatDateTimeInput(start),
+    endAt: formatDateTimeInput(end),
+    allDay: false,
+    status: 'PLANNED',
+  }
+}
+
+function getStartOfWeek(date) {
+  const value = new Date(date)
+  const day = (value.getDay() + 6) % 7
+  value.setDate(value.getDate() - day)
+  value.setHours(0, 0, 0, 0)
+  return value
+}
+
+function addDays(date, amount) {
+  const value = new Date(date)
+  value.setDate(value.getDate() + amount)
+  return value
+}
+
+function formatDateInput(date) {
+  const year = date.getFullYear()
+  const month = `${date.getMonth() + 1}`.padStart(2, '0')
+  const day = `${date.getDate()}`.padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+function formatDateTimeInput(date) {
+  const datePart = formatDateInput(date)
+  const hours = `${date.getHours()}`.padStart(2, '0')
+  const minutes = `${date.getMinutes()}`.padStart(2, '0')
+  return `${datePart}T${hours}:${minutes}`
+}
+
+function normalizeDateTimeInput(value) {
+  return value.slice(0, 16)
+}
+
+function ensureDateTimeWithSeconds(value) {
+  return value.length === 16 ? `${value}:00` : value
+}
+
+function createLocalDate(value) {
+  if (value instanceof Date) {
+    return new Date(value)
+  }
+
+  if (typeof value === 'string' && value.length === 10) {
+    const [year, month, day] = value.split('-').map(Number)
+    return new Date(year, month - 1, day)
+  }
+
+  return new Date(value)
 }
 </script>
 
@@ -245,23 +686,33 @@ function summarizeContent(content) {
   <div class="app-shell">
     <section class="hero">
       <div class="hero-copy">
-        <p class="eyebrow">Vue Board Studio</p>
-        <h1>게시글을 쓰고, 고치고, 바로 확인하는 단일 작업 화면</h1>
+        <p class="eyebrow">Team Schedule Hub</p>
+        <h1>팀 일정, 상태 공유, 일정 보드 확인이 한 화면에서 이어지는 협업 홈</h1>
         <p class="hero-description">
-          방금 만든 Spring 백엔드 `/posts` API에 연결된 프론트입니다. 목록과 상세, 작성과 수정이
-          한 화면 안에서 이어지도록 구성했습니다.
+          백엔드는 유지한 채 화면 구조를 팀 협업 일정관리용으로 바꿨습니다. 팀을 고르고,
+          기간을 바꾸고, 공용 일정을 등록하거나 수정하는 흐름을 중심으로 재구성했습니다.
         </p>
       </div>
 
       <div class="hero-stats">
         <article class="stat-card">
-          <span class="stat-label">전체 게시글</span>
-          <strong class="stat-value">{{ totalPosts }}</strong>
+          <span class="stat-label">전체 팀</span>
+          <strong class="stat-value">{{ totalTeams }}</strong>
         </article>
 
         <article class="stat-card">
-          <span class="stat-label">최근 업데이트</span>
-          <strong class="stat-value stat-value--small">{{ latestUpdatedAt }}</strong>
+          <span class="stat-label">활성 팀 멤버</span>
+          <strong class="stat-value">{{ visibleMembersCount }}</strong>
+        </article>
+
+        <article class="stat-card">
+          <span class="stat-label">조회 기간 일정</span>
+          <strong class="stat-value">{{ schedulesByStatus.ALL }}</strong>
+        </article>
+
+        <article class="stat-card">
+          <span class="stat-label">완료율</span>
+          <strong class="stat-value">{{ completionRate }}</strong>
         </article>
       </div>
     </section>
@@ -269,174 +720,527 @@ function summarizeContent(content) {
     <p v-if="noticeMessage" class="status-banner status-banner--success">{{ noticeMessage }}</p>
     <p v-if="errorMessage" class="status-banner status-banner--error">{{ errorMessage }}</p>
 
-    <section class="workspace">
-      <article class="panel editor-panel">
-        <div class="panel-header">
+    <section class="board-layout">
+      <aside class="panel sidebar">
+        <div class="sidebar-header">
           <div>
-            <p class="panel-kicker">Editor</p>
-            <h2>{{ editorHeading }}</h2>
-            <p class="panel-description">{{ editorDescription }}</p>
+            <p class="panel-kicker">Workspace</p>
+            <h2>팀 공간</h2>
+            <p class="panel-description">좌측에서 현재 작업할 팀을 선택합니다.</p>
           </div>
 
-          <div class="panel-actions">
-            <button
-              class="chip"
-              :class="{ 'chip--active': editorMode === 'create' }"
-              type="button"
-              @click="prepareCreateMode"
-            >
-              새 글
-            </button>
-            <button
-              class="chip"
-              :class="{ 'chip--active': editorMode === 'edit' }"
-              type="button"
-              :disabled="!activePost"
-              @click="prepareEditMode"
-            >
-              선택 글 수정
-            </button>
-          </div>
+          <button class="button button--secondary button--small" type="button" @click="refreshWorkspace">
+            새로고침
+          </button>
         </div>
 
-        <form class="editor-form" @submit.prevent="submitPost">
-          <label class="field">
-            <span>제목</span>
-            <input
-              v-model="form.title"
-              type="text"
-              maxlength="255"
-              placeholder="예: 오늘 작업 기록"
-            />
-          </label>
+        <div v-if="isTeamsLoading" class="empty-card">
+          <strong>팀 목록을 불러오는 중입니다.</strong>
+          <p>협업 공간 정보를 확인하고 있어요.</p>
+        </div>
 
-          <label class="field">
-            <span>내용</span>
-            <textarea
-              v-model="form.content"
-              rows="12"
-              placeholder="이 글에서 전달하고 싶은 내용을 적어보세요."
-            />
-          </label>
+        <div v-else-if="teams.length === 0" class="empty-card">
+          <strong>아직 팀이 없습니다.</strong>
+          <p>아래 폼에서 첫 팀 공간을 만들어 보세요.</p>
+        </div>
 
-          <div class="editor-meta">
-            <span>제목 {{ titleLength }}/255</span>
-            <span>내용 {{ contentLength }}자</span>
-          </div>
+        <div v-else class="team-list">
+          <button
+            v-for="team in teams"
+            :key="team.id"
+            class="team-card"
+            :class="{ 'team-card--active': team.id === activeTeamId }"
+            type="button"
+            @click="selectTeam(team.id)"
+          >
+            <div class="team-card-top">
+              <strong>{{ team.name }}</strong>
+              <span>{{ team.memberCount }}명</span>
+            </div>
+            <p>{{ summarizeText(team.description, 70) }}</p>
+          </button>
+        </div>
 
-          <div class="editor-submit">
-            <button class="button button--primary" type="submit" :disabled="isSubmitting">
-              {{ isSubmitting ? '저장 중...' : editorMode === 'create' ? '게시글 등록' : '수정 저장' }}
-            </button>
-
-            <button
-              class="button button--secondary"
-              type="button"
-              :disabled="isSubmitting || editorMode === 'create'"
-              @click="prepareCreateMode"
-            >
-              작성 모드로 전환
-            </button>
-
-            <button
-              class="button button--danger"
-              type="button"
-              :disabled="!activePost || isSubmitting"
-              @click="removeSelectedPost"
-            >
-              선택 글 삭제
-            </button>
-          </div>
-        </form>
-      </article>
-
-      <div class="content-column">
-        <article class="panel detail-panel">
-          <div class="panel-header">
+        <section class="sidebar-section">
+          <div class="section-heading">
             <div>
-              <p class="panel-kicker">Preview</p>
-              <h2>선택된 게시글</h2>
-              <p class="panel-description">목록에서 글을 누르면 상세 내용을 불러옵니다.</p>
+              <p class="panel-kicker">Members</p>
+              <h3>팀 멤버</h3>
             </div>
+            <span class="section-count">{{ visibleMembersCount }}명</span>
+          </div>
 
-            <button class="button button--secondary button--small" type="button" @click="loadPosts()">
-              새로고침
+          <div v-if="!activeTeam" class="empty-card empty-card--compact">
+            <strong>팀을 먼저 선택해 주세요.</strong>
+          </div>
+
+          <div v-else-if="isMembersLoading" class="empty-card empty-card--compact">
+            <strong>멤버 정보를 가져오는 중입니다.</strong>
+          </div>
+
+          <div v-else-if="members.length === 0" class="empty-card empty-card--compact">
+            <strong>아직 등록된 팀 멤버가 없습니다.</strong>
+            <p>백엔드의 `/users`, `/teams/{teamId}/members` API와 이어서 확장할 수 있습니다.</p>
+          </div>
+
+          <div v-else class="member-list">
+            <article v-for="member in members" :key="member.id" class="member-card">
+              <div>
+                <strong>{{ member.userName }}</strong>
+                <p>{{ member.userEmail }}</p>
+              </div>
+              <span class="member-role">{{ formatRole(member.role) }}</span>
+            </article>
+          </div>
+        </section>
+
+        <section class="sidebar-section">
+          <div class="section-heading">
+            <div>
+              <p class="panel-kicker">Directory</p>
+              <h3>사용자 디렉터리</h3>
+            </div>
+            <span class="section-count">{{ users.length }}명</span>
+          </div>
+
+          <div v-if="isUsersLoading" class="empty-card empty-card--compact">
+            <strong>사용자 목록을 불러오는 중입니다.</strong>
+          </div>
+
+          <div v-else-if="users.length === 0" class="empty-card empty-card--compact">
+            <strong>등록된 사용자가 아직 없습니다.</strong>
+            <p>팀에 추가할 협업 사용자를 먼저 만들어 주세요.</p>
+          </div>
+
+          <div v-else class="user-list">
+            <article v-for="user in users" :key="user.id" class="user-card">
+              <div>
+                <strong>{{ user.name }}</strong>
+                <p>{{ user.email }}</p>
+              </div>
+              <span class="user-badge" :class="{ 'user-badge--linked': memberUserIds.has(user.id) }">
+                {{ memberUserIds.has(user.id) ? '참여 중' : '대기 중' }}
+              </span>
+            </article>
+          </div>
+
+          <form class="mini-form" @submit.prevent="submitUser">
+            <label class="field">
+              <span>이름</span>
+              <input v-model="userForm.name" type="text" maxlength="100" placeholder="예: 김민수" />
+            </label>
+
+            <label class="field">
+              <span>이메일</span>
+              <input
+                v-model="userForm.email"
+                type="email"
+                maxlength="255"
+                placeholder="예: minsu@teamhub.dev"
+              />
+            </label>
+
+            <button class="button button--secondary" type="submit" :disabled="isSubmittingUser">
+              {{ isSubmittingUser ? '등록 중...' : '사용자 등록' }}
             </button>
+          </form>
+        </section>
+
+        <section class="sidebar-section">
+          <div class="section-heading">
+            <div>
+              <p class="panel-kicker">Assign Member</p>
+              <h3>팀에 멤버 추가</h3>
+            </div>
+            <span class="section-count">
+              {{ activeTeam ? `${availableUsers.length}명 대기` : '팀 선택 필요' }}
+            </span>
           </div>
 
-          <div v-if="isDetailLoading" class="empty-card">
-            <strong>게시글을 불러오는 중입니다.</strong>
-            <p>잠시만 기다려 주세요.</p>
+          <div v-if="!activeTeam" class="empty-card empty-card--compact">
+            <strong>어느 팀에 멤버를 넣을지 먼저 선택해 주세요.</strong>
           </div>
 
-          <div v-else-if="activePost" class="post-detail">
-            <div class="post-detail-meta">
-              <span>#{{ activePost.id }}</span>
-              <span>{{ formatDate(activePost.updatedAt) }}</span>
+          <div v-else-if="isUsersLoading" class="empty-card empty-card--compact">
+            <strong>추가 가능한 사용자를 확인하는 중입니다.</strong>
+          </div>
+
+          <div v-else-if="users.length === 0" class="empty-card empty-card--compact">
+            <strong>추가할 사용자가 없습니다.</strong>
+            <p>바로 위 섹션에서 사용자를 먼저 등록할 수 있습니다.</p>
+          </div>
+
+          <div v-else-if="availableUsers.length === 0" class="empty-card empty-card--compact">
+            <strong>현재 선택한 팀에는 이미 모든 사용자가 참여 중입니다.</strong>
+            <p>새 사용자를 만든 뒤 이 팀에 연결해 보세요.</p>
+          </div>
+
+          <form v-else class="mini-form" @submit.prevent="submitMember">
+            <label class="field">
+              <span>추가할 사용자</span>
+              <select v-model="memberForm.userId">
+                <option v-for="user in availableUsers" :key="user.id" :value="String(user.id)">
+                  {{ user.name }} · {{ user.email }}
+                </option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>권한</span>
+              <select v-model="memberForm.role">
+                <option v-for="role in TEAM_ROLES" :key="role.value" :value="role.value">
+                  {{ role.label }}
+                </option>
+              </select>
+            </label>
+
+            <button class="button button--secondary" type="submit" :disabled="isSubmittingMember">
+              {{ isSubmittingMember ? '추가 중...' : '팀 멤버 추가' }}
+            </button>
+          </form>
+        </section>
+
+        <section class="sidebar-section">
+          <div class="section-heading">
+            <div>
+              <p class="panel-kicker">Create Team</p>
+              <h3>새 팀 만들기</h3>
+            </div>
+          </div>
+
+          <form class="mini-form" @submit.prevent="submitTeam">
+            <label class="field">
+              <span>팀 이름</span>
+              <input v-model="teamForm.name" type="text" maxlength="100" placeholder="예: Product Squad" />
+            </label>
+
+            <label class="field">
+              <span>팀 설명</span>
+              <textarea
+                v-model="teamForm.description"
+                rows="4"
+                placeholder="이 팀이 어떤 협업을 하는지 간단히 적어 주세요."
+              />
+            </label>
+
+            <button class="button button--primary" type="submit" :disabled="isSubmittingTeam">
+              {{ isSubmittingTeam ? '생성 중...' : '팀 공간 생성' }}
+            </button>
+          </form>
+        </section>
+      </aside>
+
+      <main class="board-column">
+        <article class="panel toolbar-panel">
+          <div class="toolbar-row">
+            <div>
+              <p class="panel-kicker">Range</p>
+              <h2>일정 보드 범위</h2>
+              <p class="panel-description">{{ rangeLabel }}</p>
             </div>
 
-            <h3>{{ activePost.title }}</h3>
-            <p class="post-detail-body">{{ activePost.content }}</p>
-
-            <div class="post-detail-footer">
-              <span>생성 {{ formatDate(activePost.createdAt) }}</span>
-              <button class="button button--secondary button--small" type="button" @click="prepareEditMode">
-                이 글 수정하기
+            <div class="preset-row">
+              <button
+                class="chip"
+                :class="{ 'chip--active': rangePreset === 'week' }"
+                type="button"
+                @click="applyRangePreset('week')"
+              >
+                이번 주
+              </button>
+              <button
+                class="chip"
+                :class="{ 'chip--active': rangePreset === 'month' }"
+                type="button"
+                @click="applyRangePreset('month')"
+              >
+                이번 달
               </button>
             </div>
           </div>
 
-          <div v-else class="empty-card">
-            <strong>아직 선택된 게시글이 없습니다.</strong>
-            <p>오른쪽 목록에서 글을 고르거나, 첫 게시글을 작성해 보세요.</p>
-          </div>
-        </article>
+          <div class="toolbar-grid">
+            <label class="field field--compact">
+              <span>시작일</span>
+              <input v-model="fromDate" type="date" />
+            </label>
 
-        <article class="panel list-panel">
-          <div class="panel-header">
-            <div>
-              <p class="panel-kicker">Collection</p>
-              <h2>게시글 목록</h2>
-              <p class="panel-description">최신 글이 위로 오도록 정렬되어 있습니다.</p>
-            </div>
-          </div>
+            <label class="field field--compact">
+              <span>종료일</span>
+              <input v-model="toDate" type="date" />
+            </label>
 
-          <div v-if="isListLoading" class="empty-card">
-            <strong>목록을 가져오는 중입니다.</strong>
-            <p>백엔드 연결 상태를 확인하고 있어요.</p>
-          </div>
+            <button class="button button--secondary" type="button" @click="applyCustomRange">
+              커스텀 범위 적용
+            </button>
 
-          <div v-else-if="posts.length === 0" class="empty-card">
-            <strong>아직 작성된 게시글이 없습니다.</strong>
-            <p>왼쪽 에디터에서 첫 게시글을 등록해 보세요.</p>
+            <button class="button button--primary" type="button" @click="prepareScheduleCreateMode">
+              새 일정 모드
+            </button>
           </div>
 
-          <div v-else class="post-list">
+          <div class="status-filter-row">
             <button
-              v-for="post in posts"
-              :key="post.id"
-              class="post-card"
-              :class="{ 'post-card--active': post.id === activePostId }"
+              v-for="status in SCHEDULE_STATUSES"
+              :key="status.value"
+              class="status-chip"
+              :class="{ 'status-chip--active': statusFilter === status.value }"
               type="button"
-              @click="selectPost(post.id)"
+              @click="statusFilter = status.value"
             >
-              <div class="post-card-top">
-                <span class="post-card-id">#{{ post.id }}</span>
-                <span class="post-card-date">{{ formatDate(post.updatedAt) }}</span>
-              </div>
-
-              <strong>{{ post.title }}</strong>
-              <p>{{ summarizeContent(post.content) }}</p>
+              <span>{{ status.label }}</span>
+              <strong>{{ schedulesByStatus[status.value] ?? 0 }}</strong>
             </button>
           </div>
         </article>
-      </div>
+
+        <article class="panel agenda-panel">
+          <div class="panel-header">
+            <div>
+              <p class="panel-kicker">Board</p>
+              <h2>{{ activeTeam ? `${activeTeam.name} 일정 보드` : '팀 일정 보드' }}</h2>
+              <p class="panel-description">
+                {{
+                  activeTeam
+                    ? activeTeam.description || '이 팀의 협업 일정이 여기에 모입니다.'
+                    : '좌측에서 팀을 선택하면 일정 보드가 열립니다.'
+                }}
+              </p>
+            </div>
+          </div>
+
+          <div v-if="!activeTeam" class="empty-card">
+            <strong>아직 선택된 팀이 없습니다.</strong>
+            <p>좌측에서 팀을 선택하거나 새 팀을 생성해 보세요.</p>
+          </div>
+
+          <div v-else-if="isSchedulesLoading" class="empty-card">
+            <strong>일정 보드를 불러오는 중입니다.</strong>
+            <p>선택한 기간의 팀 일정을 정리하고 있어요.</p>
+          </div>
+
+          <div v-else-if="groupedSchedules.length === 0" class="empty-card">
+            <strong>선택한 범위에 일정이 없습니다.</strong>
+            <p>아래 패널에서 새로운 팀 일정을 등록해 보세요.</p>
+          </div>
+
+          <div v-else class="agenda-groups">
+            <section v-for="group in groupedSchedules" :key="group.dateKey" class="agenda-group">
+              <div class="agenda-group-header">
+                <div>
+                  <p class="agenda-date">{{ group.label }}</p>
+                  <strong>{{ group.count }}개 일정</strong>
+                </div>
+              </div>
+
+              <div class="schedule-grid">
+                <button
+                  v-for="schedule in group.items"
+                  :key="schedule.id"
+                  class="schedule-card"
+                  :class="{ 'schedule-card--active': schedule.id === activeScheduleId }"
+                  type="button"
+                  @click="selectSchedule(schedule.id)"
+                >
+                  <div class="schedule-card-top">
+                    <span class="status-badge" :class="statusClassName(schedule.status)">
+                      {{ formatStatus(schedule.status) }}
+                    </span>
+                    <span class="schedule-time">{{ formatTimeRange(schedule) }}</span>
+                  </div>
+
+                  <strong>{{ schedule.title }}</strong>
+                  <p>{{ summarizeText(schedule.description) }}</p>
+
+                  <div class="schedule-card-footer">
+                    <span>#{{ schedule.id }}</span>
+                    <span>{{ formatDateTime(schedule.updatedAt) }}</span>
+                  </div>
+                </button>
+              </div>
+            </section>
+          </div>
+        </article>
+
+        <section class="detail-column">
+          <article class="panel detail-panel">
+            <div class="panel-header">
+              <div>
+                <p class="panel-kicker">Focus</p>
+                <h2>선택 일정 상세</h2>
+                <p class="panel-description">보드에서 카드를 선택하면 상세 정보가 여기에 표시됩니다.</p>
+              </div>
+
+              <button
+                class="button button--secondary button--small"
+                type="button"
+                :disabled="!activeSchedule"
+                @click="prepareScheduleEditMode"
+              >
+                일정 수정
+              </button>
+            </div>
+
+            <div v-if="activeSchedule" class="schedule-detail">
+              <div class="detail-meta-row">
+                <span>#{{ activeSchedule.id }}</span>
+                <span>{{ formatStatus(activeSchedule.status) }}</span>
+              </div>
+
+              <h3>{{ activeSchedule.title }}</h3>
+              <p class="detail-description">{{ activeSchedule.description || '설명이 등록되지 않았습니다.' }}</p>
+
+              <dl class="detail-grid">
+                <div>
+                  <dt>시작</dt>
+                  <dd>{{ formatDateTime(activeSchedule.startAt) }}</dd>
+                </div>
+                <div>
+                  <dt>종료</dt>
+                  <dd>{{ formatDateTime(activeSchedule.endAt) }}</dd>
+                </div>
+                <div>
+                  <dt>종일 여부</dt>
+                  <dd>{{ activeSchedule.allDay ? '하루 종일' : '시간 지정' }}</dd>
+                </div>
+                <div>
+                  <dt>최근 수정</dt>
+                  <dd>{{ formatDateTime(activeSchedule.updatedAt) }}</dd>
+                </div>
+              </dl>
+            </div>
+
+            <div v-else class="empty-card">
+              <strong>아직 선택된 일정이 없습니다.</strong>
+              <p>위 일정 보드에서 카드를 눌러 상세를 확인해 보세요.</p>
+            </div>
+          </article>
+
+          <article class="panel editor-panel">
+            <div class="panel-header">
+              <div>
+                <p class="panel-kicker">Editor</p>
+                <h2>{{ scheduleEditorHeading }}</h2>
+                <p class="panel-description">{{ scheduleEditorDescription }}</p>
+              </div>
+
+              <div class="panel-actions">
+                <button
+                  class="chip"
+                  :class="{ 'chip--active': scheduleMode === 'create' }"
+                  type="button"
+                  @click="prepareScheduleCreateMode"
+                >
+                  새 일정
+                </button>
+                <button
+                  class="chip"
+                  :class="{ 'chip--active': scheduleMode === 'edit' }"
+                  type="button"
+                  :disabled="!activeSchedule"
+                  @click="prepareScheduleEditMode"
+                >
+                  선택 일정 수정
+                </button>
+              </div>
+            </div>
+
+            <form class="editor-form" @submit.prevent="submitSchedule">
+              <label class="field">
+                <span>일정 제목</span>
+                <input
+                  v-model="scheduleForm.title"
+                  type="text"
+                  maxlength="255"
+                  placeholder="예: 월간 운영 리뷰"
+                />
+              </label>
+
+              <label class="field">
+                <span>설명</span>
+                <textarea
+                  v-model="scheduleForm.description"
+                  rows="5"
+                  placeholder="회의 목적, 준비 자료, 공유해야 할 내용을 적어 주세요."
+                />
+              </label>
+
+              <div class="date-grid">
+                <label class="field field--compact">
+                  <span>시작 일시</span>
+                  <input v-model="scheduleForm.startAt" type="datetime-local" />
+                </label>
+
+                <label class="field field--compact">
+                  <span>종료 일시</span>
+                  <input v-model="scheduleForm.endAt" type="datetime-local" />
+                </label>
+              </div>
+
+              <div class="inline-controls">
+                <label class="toggle-field">
+                  <input v-model="scheduleForm.allDay" type="checkbox" />
+                  <span>하루 종일 일정</span>
+                </label>
+
+                <label class="field field--compact">
+                  <span>상태</span>
+                  <select v-model="scheduleForm.status">
+                    <option value="PLANNED">예정</option>
+                    <option value="IN_PROGRESS">진행 중</option>
+                    <option value="DONE">완료</option>
+                    <option value="CANCELED">취소</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="editor-meta">
+                <span>제목 {{ titleLength }}/255</span>
+                <span>{{ activeTeam ? `${activeTeam.name} 팀 일정` : '팀을 먼저 선택해 주세요' }}</span>
+              </div>
+
+              <div class="editor-submit">
+                <button
+                  class="button button--primary"
+                  type="submit"
+                  :disabled="!activeTeam || isSubmittingSchedule"
+                >
+                  {{
+                    isSubmittingSchedule
+                      ? '저장 중...'
+                      : scheduleMode === 'create'
+                        ? '일정 등록'
+                        : '일정 수정 저장'
+                  }}
+                </button>
+
+                <button
+                  class="button button--secondary"
+                  type="button"
+                  :disabled="isSubmittingSchedule || scheduleMode === 'create'"
+                  @click="prepareScheduleCreateMode"
+                >
+                  새 일정 모드
+                </button>
+
+                <button
+                  class="button button--danger"
+                  type="button"
+                  :disabled="!activeSchedule || isSubmittingSchedule"
+                  @click="removeSelectedSchedule"
+                >
+                  선택 일정 삭제
+                </button>
+              </div>
+            </form>
+          </article>
+        </section>
+      </main>
     </section>
   </div>
 </template>
 
 <style scoped>
-/* 전체 페이지 레이아웃과 상단 섹션 배치 */
 .app-shell {
   display: grid;
   gap: 1.5rem;
@@ -447,22 +1251,26 @@ function summarizeContent(content) {
   gap: 1.5rem;
   padding: 2rem;
   border: 1px solid var(--line-soft);
-  border-radius: 32px;
+  border-radius: 34px;
   background:
-    radial-gradient(circle at top left, rgba(255, 190, 92, 0.26), transparent 36%),
-    radial-gradient(circle at top right, rgba(39, 104, 255, 0.14), transparent 32%),
-    linear-gradient(135deg, rgba(255, 250, 240, 0.96), rgba(255, 255, 255, 0.92));
-  box-shadow: 0 30px 80px rgba(84, 57, 25, 0.12);
+    radial-gradient(circle at top left, rgba(255, 197, 113, 0.28), transparent 34%),
+    radial-gradient(circle at bottom right, rgba(29, 120, 151, 0.18), transparent 28%),
+    linear-gradient(140deg, rgba(255, 252, 244, 0.96), rgba(255, 255, 255, 0.92));
+  box-shadow: 0 32px 80px rgba(78, 57, 24, 0.12);
 }
 
-/* 상단 소개 문구와 통계 카드 */
+.hero-copy {
+  display: grid;
+  gap: 0.8rem;
+}
+
 .hero-copy h1 {
-  max-width: 12ch;
+  max-width: 18ch;
   margin-top: 0.45rem;
   color: var(--ink-strong);
-  font-size: clamp(2.3rem, 4.6vw, 4.6rem);
-  line-height: 0.98;
-  letter-spacing: -0.07em;
+  font-size: clamp(2.9rem, 5vw, 5.2rem);
+  line-height: 0.92;
+  letter-spacing: -0.075em;
 }
 
 .eyebrow,
@@ -477,29 +1285,36 @@ function summarizeContent(content) {
 
 .hero-description,
 .panel-description,
-.post-card p,
+.team-card p,
+.schedule-card p,
+.detail-description,
 .empty-card p,
-.post-detail-body {
+.member-card p,
+.user-card p {
   color: var(--ink-muted);
 }
 
 .hero-description {
-  max-width: 58ch;
-  margin-top: 1rem;
+  max-width: 90ch;
   font-size: 1.02rem;
 }
 
 .hero-stats {
   display: grid;
   gap: 1rem;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: stretch;
 }
 
 .stat-card {
-  padding: 1.3rem;
-  border: 1px solid rgba(120, 78, 16, 0.12);
+  display: grid;
+  align-content: start;
+  gap: 0.4rem;
+  min-height: 148px;
+  padding: 1.2rem;
+  border: 1px solid rgba(117, 81, 24, 0.12);
   border-radius: 24px;
-  background: rgba(255, 255, 255, 0.72);
+  background: rgba(255, 255, 255, 0.76);
   backdrop-filter: blur(18px);
 }
 
@@ -507,17 +1322,11 @@ function summarizeContent(content) {
   display: block;
   margin-top: 0.55rem;
   color: var(--ink-strong);
-  font-size: 2.1rem;
+  font-size: 2rem;
   font-weight: 700;
   letter-spacing: -0.06em;
 }
 
-.stat-value--small {
-  font-size: 1.05rem;
-  line-height: 1.4;
-}
-
-/* 성공/에러 상태 배너 */
 .status-banner {
   padding: 0.95rem 1.1rem;
   border-radius: 18px;
@@ -525,91 +1334,181 @@ function summarizeContent(content) {
 }
 
 .status-banner--success {
-  color: #22511c;
-  background: rgba(137, 220, 128, 0.22);
-  border: 1px solid rgba(84, 162, 76, 0.22);
+  color: #24571d;
+  background: rgba(146, 224, 133, 0.2);
+  border: 1px solid rgba(90, 171, 81, 0.22);
 }
 
 .status-banner--error {
-  color: #7e2d26;
-  background: rgba(255, 158, 143, 0.18);
-  border: 1px solid rgba(196, 76, 54, 0.22);
+  color: #7a2c24;
+  background: rgba(255, 166, 151, 0.18);
+  border: 1px solid rgba(199, 84, 62, 0.22);
 }
 
-/* 좌측 에디터 + 우측 상세/목록 영역 */
-.workspace {
+.board-layout {
   display: grid;
   gap: 1.5rem;
 }
 
 .panel {
-  padding: 1.45rem;
+  padding: 1.35rem;
   border: 1px solid var(--line-soft);
   border-radius: 30px;
-  background: rgba(255, 255, 255, 0.82);
-  box-shadow: 0 20px 60px rgba(72, 48, 21, 0.08);
-  animation: rise-in 0.5s ease;
+  background: rgba(255, 255, 255, 0.84);
+  box-shadow: 0 20px 60px rgba(69, 47, 22, 0.08);
+  animation: rise-in 0.45s ease;
 }
 
-/* 데스크톱에서는 에디터를 상단에 고정해 긴 목록에서도 입력 영역이 보이게 한다. */
-.editor-panel {
-  position: sticky;
-  top: 1.25rem;
+.sidebar,
+.detail-column {
   align-self: start;
 }
 
-.panel-header {
+.sidebar-header,
+.panel-header,
+.section-heading,
+.toolbar-row,
+.team-card-top,
+.schedule-card-top,
+.schedule-card-footer,
+.detail-meta-row,
+.editor-meta {
   display: flex;
-  gap: 1rem;
+  gap: 0.9rem;
   justify-content: space-between;
   align-items: flex-start;
 }
 
-.panel-header h2 {
-  margin-top: 0.45rem;
+.sidebar-header h2,
+.panel-header h2,
+.toolbar-row h2 {
+  margin-top: 0.4rem;
   color: var(--ink-strong);
-  font-size: 1.7rem;
+  font-size: 1.65rem;
   letter-spacing: -0.04em;
 }
 
-.panel-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-  justify-content: flex-end;
+.team-list,
+.member-list,
+.user-list,
+.agenda-groups,
+.schedule-grid,
+.detail-column,
+.sidebar,
+.board-column {
+  display: grid;
+  gap: 1rem;
 }
 
-.chip {
-  padding: 0.72rem 0.95rem;
-  border: 1px solid rgba(82, 63, 34, 0.16);
-  border-radius: 999px;
-  color: var(--ink-soft);
-  background: rgba(255, 255, 255, 0.9);
-  font: inherit;
-  font-weight: 600;
+.sidebar-section {
+  display: grid;
+  gap: 0.8rem;
+  padding-top: 0.2rem;
+  border-top: 1px solid rgba(126, 91, 36, 0.1);
+}
+
+.section-count {
+  color: var(--ink-faint);
+  font-weight: 700;
+}
+
+.team-card,
+.schedule-card {
+  width: 100%;
+  padding: 1rem;
+  border: 1px solid rgba(112, 77, 21, 0.12);
+  border-radius: 22px;
+  color: inherit;
+  text-align: left;
+  background: rgba(255, 255, 255, 0.92);
   cursor: pointer;
   transition:
     transform 0.18s ease,
     border-color 0.18s ease,
+    box-shadow 0.18s ease,
     background-color 0.18s ease;
 }
 
-.chip:disabled {
-  cursor: not-allowed;
-  opacity: 0.45;
+.team-card:hover,
+.schedule-card:hover,
+.button:hover:not(:disabled),
+.chip:hover:not(:disabled),
+.status-chip:hover:not(:disabled) {
+  transform: translateY(-2px);
 }
 
-.chip--active {
-  border-color: transparent;
-  color: white;
-  background: linear-gradient(135deg, #e87438, #d34e2a);
+.team-card--active,
+.schedule-card--active {
+  border-color: rgba(212, 97, 51, 0.46);
+  background: linear-gradient(135deg, rgba(255, 244, 231, 0.95), rgba(255, 255, 255, 0.96));
+  box-shadow: 0 18px 32px rgba(204, 117, 60, 0.12);
 }
 
-/* 입력 폼 영역 */
+.team-card-top strong,
+.schedule-card strong,
+.schedule-detail h3,
+.section-heading h3 {
+  color: var(--ink-strong);
+}
+
+.team-card-top span,
+.schedule-card-footer,
+.schedule-time,
+.detail-meta-row,
+.member-role,
+.agenda-group-header strong {
+  color: var(--ink-faint);
+}
+
+.member-card {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  align-items: center;
+  padding: 0.9rem 1rem;
+  border-radius: 18px;
+  background: rgba(255, 249, 242, 0.82);
+  border: 1px solid rgba(116, 80, 28, 0.08);
+}
+
+.user-card {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  align-items: center;
+  padding: 0.9rem 1rem;
+  border-radius: 18px;
+  background: rgba(247, 252, 253, 0.88);
+  border: 1px solid rgba(37, 97, 124, 0.08);
+}
+
+.member-role {
+  padding: 0.34rem 0.62rem;
+  border-radius: 999px;
+  background: rgba(236, 141, 90, 0.12);
+  color: var(--accent-strong);
+  font-size: 0.82rem;
+  font-weight: 700;
+}
+
+.user-badge {
+  padding: 0.34rem 0.62rem;
+  border-radius: 999px;
+  background: rgba(164, 175, 181, 0.18);
+  color: var(--ink-faint);
+  font-size: 0.82rem;
+  font-weight: 700;
+}
+
+.user-badge--linked {
+  background: rgba(71, 169, 120, 0.16);
+  color: #1e6941;
+}
+
+.mini-form,
 .editor-form {
   display: grid;
   gap: 1rem;
-  margin-top: 1.35rem;
 }
 
 .field {
@@ -623,12 +1522,13 @@ function summarizeContent(content) {
 }
 
 .field input,
-.field textarea {
+.field textarea,
+.field select {
   width: 100%;
-  padding: 0.9rem 1rem;
-  border: 1px solid rgba(108, 79, 34, 0.14);
-  border-radius: 20px;
-  background: rgba(254, 252, 247, 0.96);
+  padding: 0.88rem 0.95rem;
+  border: 1px solid rgba(111, 80, 30, 0.14);
+  border-radius: 18px;
+  background: rgba(255, 251, 245, 0.96);
   color: var(--ink-strong);
   font: inherit;
   transition:
@@ -638,44 +1538,189 @@ function summarizeContent(content) {
 }
 
 .field textarea {
-  min-height: 14rem;
   resize: vertical;
 }
 
 .field input:focus,
-.field textarea:focus {
+.field textarea:focus,
+.field select:focus {
   outline: none;
-  border-color: rgba(221, 108, 54, 0.48);
-  box-shadow: 0 0 0 6px rgba(241, 142, 93, 0.12);
+  border-color: rgba(222, 110, 55, 0.5);
+  box-shadow: 0 0 0 6px rgba(241, 147, 96, 0.12);
   transform: translateY(-1px);
 }
 
-/* 폼 하단 메타 정보와 액션 버튼 */
-.editor-meta,
-.post-detail-meta,
-.post-detail-footer,
-.post-card-top {
-  display: flex;
-  gap: 0.8rem;
-  justify-content: space-between;
-  align-items: center;
-  color: var(--ink-faint);
-  font-size: 0.92rem;
+.field--compact span {
+  font-size: 0.9rem;
 }
 
+.toolbar-panel {
+  display: grid;
+  gap: 1rem;
+}
+
+.toolbar-grid,
+.preset-row,
+.status-filter-row,
+.panel-actions,
+.date-grid,
+.inline-controls,
 .editor-submit {
   display: flex;
+  gap: 0.75rem;
   flex-wrap: wrap;
-  gap: 0.7rem;
 }
 
-/* 공통 버튼 스타일 */
+.chip,
+.status-chip {
+  border: 1px solid rgba(103, 74, 31, 0.14);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.9);
+  color: var(--ink-soft);
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+  transition:
+    transform 0.18s ease,
+    border-color 0.18s ease,
+    background-color 0.18s ease;
+}
+
+.chip {
+  padding: 0.7rem 0.95rem;
+}
+
+.status-chip {
+  display: inline-flex;
+  gap: 0.6rem;
+  align-items: center;
+  padding: 0.72rem 0.92rem;
+}
+
+.chip--active,
+.status-chip--active {
+  border-color: transparent;
+  color: white;
+  background: linear-gradient(135deg, #e7773a, #cf4c29);
+}
+
+.agenda-group {
+  display: grid;
+  gap: 0.8rem;
+}
+
+.agenda-group + .agenda-group {
+  padding-top: 0.7rem;
+  border-top: 1px solid rgba(116, 80, 28, 0.08);
+}
+
+.agenda-date {
+  color: var(--accent-strong);
+  font-size: 0.9rem;
+  font-weight: 700;
+}
+
+.schedule-grid {
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+}
+
+.status-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.38rem 0.7rem;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.status-badge--planned {
+  color: #a85a17;
+  background: rgba(245, 178, 91, 0.18);
+}
+
+.status-badge--in-progress {
+  color: #165986;
+  background: rgba(106, 176, 233, 0.2);
+}
+
+.status-badge--done {
+  color: #25602c;
+  background: rgba(129, 209, 133, 0.22);
+}
+
+.status-badge--canceled {
+  color: #8e2b24;
+  background: rgba(238, 133, 118, 0.2);
+}
+
+.detail-panel,
+.editor-panel {
+  height: 100%;
+}
+
+.schedule-detail {
+  display: grid;
+  gap: 1rem;
+}
+
+.schedule-detail h3 {
+  font-size: 1.9rem;
+  line-height: 1.08;
+  letter-spacing: -0.04em;
+}
+
+.detail-description {
+  white-space: pre-wrap;
+}
+
+.detail-grid {
+  display: grid;
+  gap: 0.85rem;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.detail-grid div {
+  display: grid;
+  gap: 0.2rem;
+  padding: 0.9rem;
+  border-radius: 20px;
+  background: rgba(255, 248, 239, 0.82);
+}
+
+.detail-grid dt {
+  color: var(--ink-faint);
+  font-size: 0.84rem;
+  font-weight: 700;
+}
+
+.detail-grid dd {
+  color: var(--ink-strong);
+  font-weight: 600;
+}
+
+.toggle-field {
+  display: inline-flex;
+  gap: 0.6rem;
+  align-items: center;
+  padding: 0.8rem 0.95rem;
+  border-radius: 18px;
+  background: rgba(255, 249, 241, 0.88);
+  color: var(--ink-soft);
+  font-weight: 600;
+}
+
+.toggle-field input {
+  inline-size: 1rem;
+  block-size: 1rem;
+}
+
 .button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   min-height: 46px;
-  padding: 0.8rem 1.1rem;
+  padding: 0.8rem 1.08rem;
   border: 0;
   border-radius: 999px;
   font: inherit;
@@ -683,36 +1728,31 @@ function summarizeContent(content) {
   cursor: pointer;
   transition:
     transform 0.18s ease,
-    opacity 0.18s ease,
-    box-shadow 0.18s ease;
+    box-shadow 0.18s ease,
+    opacity 0.18s ease;
 }
 
-.button:hover:not(:disabled),
-.chip:hover:not(:disabled),
-.post-card:hover {
-  transform: translateY(-2px);
-}
-
-.button:disabled {
+.button:disabled,
+.chip:disabled {
   cursor: not-allowed;
   opacity: 0.5;
 }
 
 .button--primary {
   color: white;
-  background: linear-gradient(135deg, #1c5169, #0f8292);
-  box-shadow: 0 14px 30px rgba(22, 91, 112, 0.24);
+  background: linear-gradient(135deg, #14556e, #0f7f8d);
+  box-shadow: 0 14px 30px rgba(19, 91, 114, 0.22);
 }
 
 .button--secondary {
   color: var(--ink-soft);
-  background: rgba(255, 245, 230, 0.84);
-  border: 1px solid rgba(131, 90, 26, 0.12);
+  background: rgba(255, 245, 229, 0.86);
+  border: 1px solid rgba(128, 91, 34, 0.12);
 }
 
 .button--danger {
-  color: #8c271c;
-  background: rgba(255, 217, 207, 0.82);
+  color: #8f261d;
+  background: rgba(255, 220, 210, 0.82);
 }
 
 .button--small {
@@ -720,106 +1760,69 @@ function summarizeContent(content) {
   padding-inline: 0.95rem;
 }
 
-/* 상세 보기 / 빈 상태 카드 */
-.content-column {
-  display: grid;
-  gap: 1.5rem;
-}
-
-.post-detail {
-  display: grid;
-  gap: 1rem;
-  margin-top: 1.2rem;
-}
-
-.post-detail h3 {
-  color: var(--ink-strong);
-  font-size: clamp(1.5rem, 2vw, 2rem);
-  line-height: 1.1;
-  letter-spacing: -0.04em;
-}
-
-.post-detail-body {
-  white-space: pre-wrap;
-  font-size: 1rem;
-}
-
 .empty-card {
   display: grid;
   gap: 0.45rem;
-  margin-top: 1.2rem;
-  padding: 1.2rem;
-  border: 1px dashed rgba(123, 83, 20, 0.2);
+  padding: 1.1rem;
+  border: 1px dashed rgba(126, 87, 28, 0.2);
   border-radius: 22px;
-  background: rgba(255, 249, 240, 0.7);
+  background: rgba(255, 250, 243, 0.75);
 }
 
 .empty-card strong {
   color: var(--ink-strong);
 }
 
-/* 게시글 목록 카드 */
-.post-list {
-  display: grid;
-  gap: 0.9rem;
-  margin-top: 1.2rem;
+.empty-card--compact {
+  padding: 0.9rem;
 }
 
-.post-card {
-  display: grid;
-  gap: 0.7rem;
-  width: 100%;
-  padding: 1rem;
-  border: 1px solid rgba(111, 74, 14, 0.12);
-  border-radius: 22px;
-  color: inherit;
-  text-align: left;
-  background: rgba(255, 255, 255, 0.9);
-  cursor: pointer;
-  transition:
-    transform 0.18s ease,
-    border-color 0.18s ease,
-    background-color 0.18s ease,
-    box-shadow 0.18s ease;
-}
-
-.post-card--active {
-  border-color: rgba(225, 113, 58, 0.55);
-  background: linear-gradient(135deg, rgba(255, 243, 229, 0.96), rgba(255, 255, 255, 0.96));
-  box-shadow: 0 18px 30px rgba(208, 122, 61, 0.12);
-}
-
-.post-card strong {
-  color: var(--ink-strong);
-  font-size: 1.08rem;
-}
-
-.post-card-id {
-  color: var(--accent-strong);
-  font-weight: 700;
-}
-
-.post-card-date {
-  color: var(--ink-faint);
-}
-
-/* 반응형 레이아웃 조정 */
-@media (min-width: 1040px) {
+@media (min-width: 1180px) {
   .hero {
-    grid-template-columns: minmax(0, 1.35fr) minmax(280px, 0.65fr);
-    align-items: end;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2rem;
   }
 
-  .workspace {
-    grid-template-columns: minmax(340px, 420px) minmax(0, 1fr);
+  .board-layout {
+    grid-template-columns: 300px minmax(0, 1fr);
     align-items: start;
+  }
+
+  .sidebar {
+    position: sticky;
+    top: 1.1rem;
+  }
+
+  .detail-column {
+    grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+    align-items: start;
+  }
+}
+
+@media (max-width: 1360px) {
+  .hero-copy h1 {
+    max-width: 20ch;
+  }
+
+  .detail-column {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 960px) {
+  .hero-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .detail-grid {
+    grid-template-columns: 1fr;
   }
 }
 
 @media (max-width: 720px) {
   .hero,
   .panel {
-    padding: 1.2rem;
+    padding: 1.15rem;
     border-radius: 24px;
   }
 
@@ -831,26 +1834,36 @@ function summarizeContent(content) {
     grid-template-columns: 1fr;
   }
 
+  .sidebar-header,
   .panel-header,
-  .editor-meta,
-  .post-detail-meta,
-  .post-detail-footer,
-  .post-card-top {
+  .toolbar-row,
+  .section-heading,
+  .team-card-top,
+  .schedule-card-top,
+  .schedule-card-footer,
+  .detail-meta-row,
+  .editor-meta {
     flex-direction: column;
     align-items: flex-start;
   }
 
+  .toolbar-grid,
+  .preset-row,
+  .status-filter-row,
+  .panel-actions,
+  .date-grid,
+  .inline-controls,
   .editor-submit {
     flex-direction: column;
   }
 
   .button,
-  .chip {
+  .chip,
+  .status-chip {
     width: 100%;
   }
 }
 
-/* 등장 애니메이션 */
 @keyframes rise-in {
   from {
     opacity: 0;
