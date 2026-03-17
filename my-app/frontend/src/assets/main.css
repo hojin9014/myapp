@@ -1,35 +1,16 @@
 @import './base.css';
 
 #app {
-  max-width: 1280px;
+  /* 앱 전체 최대 너비와 좌우 여백을 여기서 관리한다. */
+  width: min(1240px, calc(100% - 2rem));
   margin: 0 auto;
-  padding: 2rem;
-  font-weight: normal;
+  padding: 2rem 0 3rem;
 }
 
-a,
-.green {
-  text-decoration: none;
-  color: hsla(160, 100%, 37%, 1);
-  transition: 0.4s;
-  padding: 3px;
-}
-
-@media (hover: hover) {
-  a:hover {
-    background-color: hsla(160, 100%, 37%, 0.2);
-  }
-}
-
-@media (min-width: 1024px) {
-  body {
-    display: flex;
-    place-items: center;
-  }
-
+@media (max-width: 720px) {
   #app {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    padding: 0 2rem;
+    /* 모바일에서는 더 좁은 화면에 맞게 여백을 조금 줄인다. */
+    width: min(100% - 1rem, 1240px);
+    padding-top: 1rem;
   }
 }

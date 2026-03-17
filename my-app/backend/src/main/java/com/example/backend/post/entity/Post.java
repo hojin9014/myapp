@@ -4,6 +4,10 @@ import jakarta.persistence.*;
 
 import java.time.LocalDateTime;
 
+/**
+ * 게시글 테이블(posts)에 매핑되는 JPA 엔티티다.
+ * DB에 실제로 저장되는 게시글 데이터 구조를 표현한다.
+ */
 @Entity
 @Table(name = "posts")
 public class Post {
@@ -39,6 +43,10 @@ public class Post {
         this.content = content;
     }
 
+    /**
+     * insert 직전에 실행된다.
+     * 처음 저장되는 시점의 생성일/수정일을 동일한 값으로 맞춘다.
+     */
     @PrePersist
     public void onCreate() {
         LocalDateTime now = LocalDateTime.now();
@@ -46,6 +54,10 @@ public class Post {
         updatedAt = now;
     }
 
+    /**
+     * update 직전에 실행된다.
+     * 엔티티가 수정될 때마다 최종 수정 시각을 자동으로 갱신한다.
+     */
     @PreUpdate
     public void onUpdate() {
         updatedAt = LocalDateTime.now();
@@ -90,6 +102,7 @@ public class Post {
     public void update(String title, String content) {
         this.title = title;
         this.content = content;
+        // 응답 직전에 최신 수정 시각이 보이도록 메모리 상 값도 즉시 갱신한다.
         this.updatedAt = LocalDateTime.now();
     }
 }

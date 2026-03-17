@@ -30,9 +30,16 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+/**
+ * 컨트롤러 단위 테스트다.
+ * 실제 서비스 구현 대신 Mock을 주입해서 HTTP 요청/응답 매핑이 올바른지 확인한다.
+ */
 @ExtendWith(MockitoExtension.class)
 class PostControllerTest {
 
+    /**
+     * 컨트롤러가 서비스 계층을 올바르게 호출하는지만 보기 위해 Mock 객체를 사용한다.
+     */
     @Mock
     private PostService postService;
 
@@ -40,6 +47,7 @@ class PostControllerTest {
 
     @BeforeEach
     void setUp() {
+        // Spring 전체 컨텍스트를 띄우지 않고도 컨트롤러와 예외 처리 흐름을 테스트할 수 있다.
         mockMvc = MockMvcBuilders.standaloneSetup(new PostController(postService))
                 .setControllerAdvice(new PostExceptionHandler())
                 .build();
@@ -47,6 +55,7 @@ class PostControllerTest {
 
     @Test
     void createReturnsCreatedPost() throws Exception {
+        // 생성 성공 시 201 상태 코드와 응답 JSON 구조가 맞는지 확인한다.
         LocalDateTime now = LocalDateTime.of(2026, 3, 17, 12, 0);
         PostResponse response = new PostResponse(1L, "제목", "내용", now, now);
 
@@ -69,6 +78,7 @@ class PostControllerTest {
 
     @Test
     void findAllReturnsPosts() throws Exception {
+        // 목록 조회가 배열 형태로 내려오고, 정렬된 응답을 그대로 반환하는지 확인한다.
         LocalDateTime now = LocalDateTime.of(2026, 3, 17, 12, 0);
 
         when(postService.findAll()).thenReturn(List.of(
@@ -85,6 +95,7 @@ class PostControllerTest {
 
     @Test
     void findByIdReturns404WhenMissing() throws Exception {
+        // 서비스에서 게시글 미존재 예외가 발생하면 404 응답으로 변환되는지 본다.
         when(postService.findById(99L)).thenThrow(new PostNotFoundException(99L));
 
         mockMvc.perform(get("/posts/99"))
@@ -95,6 +106,7 @@ class PostControllerTest {
 
     @Test
     void updateReturnsUpdatedPost() throws Exception {
+        // 수정 요청이 정상 처리되면 수정된 데이터가 응답 본문에 담기는지 확인한다.
         LocalDateTime createdAt = LocalDateTime.of(2026, 3, 17, 12, 0);
         LocalDateTime updatedAt = LocalDateTime.of(2026, 3, 17, 12, 30);
         PostResponse response = new PostResponse(1L, "수정 제목", "수정 내용", createdAt, updatedAt);
@@ -117,6 +129,7 @@ class PostControllerTest {
 
     @Test
     void deleteReturnsNoContent() throws Exception {
+        // 삭제는 응답 본문 없이 204만 내려오면 되므로 상태 코드 위주로 검증한다.
         doNothing().when(postService).delete(1L);
 
         mockMvc.perform(delete("/posts/1"))
